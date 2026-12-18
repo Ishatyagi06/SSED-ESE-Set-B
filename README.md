@@ -217,3 +217,155 @@ Create one Grafana alert rule:
 5. HPA is not required in this Set B paper.
 6. Use the cluster's default StorageClass for PVC provisioning where available. If dynamic provisioning is unavailable, assess the PVC manifest and documented storage limitation fairly.
 7. Award marks for working, verifiable configurations rather than the mere presence of YAML files.
+
+---
+
+# Submission & Implementation Documentation
+
+- **Student Name:** `[YOUR NAME]`
+- **University Roll Number:** `[YOUR UNIVERSITY ROLL NUMBER]`
+- **Forked GitHub Repository:** `https://github.com/Ishatyagi06/SSED-ESE-Set-B`
+- **Cluster Environment:** Docker Desktop Kubernetes (`kind` v1.36.1, single control-plane node `desktop-control-plane`)
+- **Container Registry Images:**
+  - Backend: `ishatyagi06/food-ordering-backend:1.0.0` (`https://hub.docker.com/r/ishatyagi06/food-ordering-backend`)
+  - Frontend: `ishatyagi06/food-ordering-frontend:1.0.0` (`https://hub.docker.com/r/ishatyagi06/food-ordering-frontend`)
+
+---
+
+## Project Structure
+
+```text
+├── backend/
+│   ├── Dockerfile                     # Multi-stage Maven + Eclipse Temurin 17 JRE Alpine build
+│   ├── .dockerignore
+│   ├── pom.xml
+│   └── src/main/...
+├── frontend/
+│   ├── Dockerfile                     # Multi-stage Node 20 Alpine + Nginx 1.27 Alpine build
+│   ├── .dockerignore
+│   ├── nginx.conf                     # Reverse proxies /api/ and /actuator/ to http://backend:8080
+│   └── src/...
+├── k8s/
+│   ├── 00-namespace.yaml              # food-ordering Namespace
+│   ├── 01-configmap.yaml              # DB host/port/name, Spring datasource URL, server port
+│   ├── 02-secret.yaml                 # MySQL and Spring datasource credentials
+│   ├── 03-database-pvc.yaml           # 1Gi PersistentVolumeClaim (standard StorageClass)
+│   ├── 04-database.yaml               # MySQL 8.0 Deployment (with startup/readiness/liveness probes) + ClusterIP Service
+│   ├── 05-backend.yaml                # Spring Boot Deployment (resource limits, /health probes) + ClusterIP Service
+│   ├── 06-frontend.yaml               # Angular/Nginx Deployment (resource limits) + NodePort Service (30080)
+│   └── 07-ingress.yaml                # Standard Ingress manifest (food-ordering.local)
+├── prometheus/
+│   └── prometheus.yml                 # Scrape config for backend (/actuator/prometheus) & kube-state-metrics
+├── monitoring/
+│   ├── README.md                      # Monitoring setup reproduction guide
+│   ├── 00-namespace.yaml              # monitoring Namespace
+│   ├── 01-kube-state-metrics.yaml     # kube-state-metrics Deployment, RBAC & Service
+│   ├── 02-prometheus.yaml             # Prometheus Deployment, RBAC, ConfigMap & Service
+│   └── 03-grafana.yaml                # Grafana Deployment, Datasource & Dashboard provisioning
+├── grafana/
+│   ├── food-ordering-dashboard.json   # Exported "Food Ordering Application Performance" dashboard
+│   └── alert-rule.json                # Exported "High Backend P95 Latency (>1s)" alert rule
+├── screenshots/                       # Evidence screenshots (SS-01 to SS-12)
+└── docker-compose.yml                 # Optional local multi-container setup
+```
+
+---
+
+## Q1 Setup & Verification Commands
+
+### 1. Build and Push Docker Images
+```powershell
+docker build -t ishatyagi06/food-ordering-backend:1.0.0 -t ishatyagi06/food-ordering-backend:latest ./backend
+docker build -t ishatyagi06/food-ordering-frontend:1.0.0 -t ishatyagi06/food-ordering-frontend:latest ./frontend
+
+docker login
+docker push ishatyagi06/food-ordering-backend:1.0.0
+docker push ishatyagi06/food-ordering-backend:latest
+docker push ishatyagi06/food-ordering-frontend:1.0.0
+docker push ishatyagi06/food-ordering-frontend:latest
+```
+
+### 2. Deploy Kubernetes Manifests
+```powershell
+kubectl apply -f k8s/
+kubectl rollout status deployment/mysql -n food-ordering
+kubectl rollout status deployment/backend -n food-ordering
+kubectl rollout status deployment/frontend -n food-ordering
+```
+
+### 3. Verify Q1 Deployment & Connectivity
+```powershell
+kubectl get all,pvc,cm,secret,ingress -n food-ordering
+
+# Port-forward Frontend (8081 -> 80) and Backend (8080 -> 8080)
+kubectl port-forward svc/frontend 8081:80 -n food-ordering
+kubectl port-forward svc/backend 8080:8080 -n food-ordering
+```
+
+### 4. Application URLs & API Verification
+- **Frontend Web UI:** `http://localhost:8081` (or NodePort `30080` / Ingress host `food-ordering.local` when Ingress controller is installed)
+- **Backend Health Check:** `http://localhost:8080/health` → `{"status":"ok"}`
+- **Backend Prometheus Metrics:** `http://localhost:8080/actuator/prometheus`
+- **Menu API (`GET /api/menu`):** Returns `Margherita Pizza`, `Veg Burger`, `Pasta Alfredo`
+- **Demo Order API (`POST /api/orders`):**
+  ```powershell
+  Invoke-RestMethod -Method Post -Uri "http://localhost:8081/api/orders" `
+    -ContentType "application/json" `
+    -Body '{"items":[{"id":1,"name":"Margherita Pizza","price":249}]}'
+  ```
+  Returns `{"message":"Demo order received","orderId":"FOOD-...","persistedToDb":true,...}` confirming MySQL connectivity via Kubernetes Service DNS (`mysql:3306`).
+
+---
+
+## Q2 Setup, PromQL Queries & Alerting
+
+### 1. Deploy Monitoring Stack
+```powershell
+kubectl apply -f monitoring/00-namespace.yaml
+kubectl apply -f monitoring/01-kube-state-metrics.yaml
+kubectl apply -f monitoring/02-prometheus.yaml
+
+kubectl create configmap grafana-dashboards `
+  --from-file=food-ordering-dashboard.json=grafana/food-ordering-dashboard.json `
+  -n monitoring --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f monitoring/03-grafana.yaml
+
+kubectl port-forward svc/prometheus 9090:9090 -n monitoring
+kubectl port-forward svc/grafana 3000:3000 -n monitoring
+```
+
+### 2. Monitoring URLs
+- **Prometheus UI:** `http://localhost:9090` (Targets: `http://localhost:9090/targets`)
+- **Grafana UI:** `http://localhost:3000` (Username: `admin`, Password: `admin`)
+
+### 3. PromQL Queries Executed
+1. **HTTP Request Rate:**
+   ```promql
+   sum(rate(http_server_requests_seconds_count[5m]))
+   ```
+   Calculates total requests per second across all Spring Boot HTTP endpoints over a 5-minute window.
+2. **95th Percentile HTTP Response Latency:**
+   ```promql
+   histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket[5m])))
+   ```
+   Uses Micrometer histogram buckets (`http_server_requests_seconds_bucket`) to compute the 95th percentile response time in seconds.
+3. **HTTP 5xx Response Rate:**
+   ```promql
+   sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+   ```
+   Measures per-second rate of `5xx` server errors (returns empty / `0` when the application has no 5xx failures).
+4. **Backend Pod Availability (Panel 4 via `kube-state-metrics`):**
+   ```promql
+   sum(kube_pod_status_ready{namespace="food-ordering", pod=~"backend-.*", condition="true"})
+   ```
+
+### 4. Grafana Alert Rule Demonstration
+- **Rule Name:** `High Backend P95 Latency (>1s)` (stored in `grafana/alert-rule.json`)
+- **Condition:** `histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket[1m]))) > 1` AND `sum(rate(http_server_requests_seconds_count[1m])) > 0.05`
+- **False-Alert Prevention:** The minimum-traffic guard (`> 0.05 req/s`) suppresses alerts during idle periods or isolated cold-start spikes.
+- **Evaluation & Pending Window:** Evaluates every `30s`; requires `2m` consecutive violation before firing.
+- **Controlled Latency Trigger Test:**
+  ```powershell
+  1..90 | ForEach-Object { Invoke-RestMethod "http://localhost:8081/api/menu?delayMs=1500" | Out-Null; Start-Sleep -Milliseconds 300 }
+  ```
+  Observed transitions: `inactive` → `pending` (at 30s–120s) → `firing` (`Alerting`, at 150s).
